@@ -1,0 +1,930 @@
+<!DOCTYPE html>
+<html lang="sr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marko Kraljevic</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #14101c; display: flex; align-items: center; justify-content: center; }
+  canvas { background: #000; max-width: 100vw; max-height: 100vh; image-rendering: pixelated; border: 2px solid #3a2f55; }
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<script>
+/* =====================================================
+   MARKO KRALJEVIC - 2D platformer, 3 nivoa + boss, bez sprajtova
+   Kontrole:
+     A / D ili strelice  - kretanje
+     W / Space / Gore    - skok
+     J ili Z             - mac (udarac)
+     K ili X             - bacanje buzdovana (vraca se)
+     L ili Shift (drzi)  - stit
+     S ili strelica dole - cucanje (izbegava strele)
+     Enter               - start / restart
+   ===================================================== */
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const GROUND_Y = 460;
+const G = GROUND_Y;
+
+// ---------- NIVOI ----------
+// segs: [odX, doX] komadi zemlje (izmedju njih su provalije)
+// plats: [x, y, sirina] lebdece platforme
+// enemies: macevaoci [x, y, minX, maxX]   archers: strelci [x, y]
+const LEVELS = [
+  { name:'Nivo 1', theme:'hills', len:4200,
+    segs:[[0,900],[1020,1700],[1820,2600],[2720,3400],[3520,4200]],
+    plats:[[400,370,160],[1200,370,140],[1400,290,120],
+           [2000,370,200],[2300,300,140],[2900,370,160],[3150,300,140]],
+    checkpoints:[40,1040,1840,2740,3540],
+    doorX:4080,
+    enemies:[
+      [620,G,520,860],[780,G,520,860],
+      [1150,G,1040,1300],[1500,G,1420,1680],
+      [2050,370,2000,2190],
+      [1950,G,1840,2100],[2400,G,2250,2580],
+      [2850,G,2740,3000],[3200,G,3050,3380],
+      [3700,G,3540,3820],[3920,G,3860,4040]
+    ],
+    archers:[],
+    clear:['Marko ulazi u mracnu sumu...', 'Strelci vrebaju - koristi stit!'] },
+  { name:'Nivo 2 - Suma', theme:'forest', len:4800,
+    segs:[[0,700],[820,1500],[1640,2300],[2420,3100],[3240,3900],[4020,4800]],
+    plats:[[300,370,140],[1000,370,160],[1250,290,120],
+           [1850,370,160],[2050,290,130],[2650,370,160],[2900,290,130],
+           [3450,370,160],[3700,290,120]],
+    checkpoints:[40,840,1660,2440,3260,4040],
+    doorX:4680,
+    enemies:[
+      [520,G,400,690],[950,G,840,1100],[1750,G,1660,1900],[2200,G,2100,2290],
+      [2550,G,2440,2640],[3000,G,2900,3090],[3350,G,3260,3440],[4150,G,4030,4350]
+    ],
+    archers:[
+      [1440,G],[1100,370],[2240,G],[2120,290],
+      [3040,G],[3560,370],[4400,G],[4560,G]
+    ],
+    clear:['Pred Markom se die dvorac...', 'Unutra ga ceka Musa Kesedzija - covek sa tri srca!'] },
+  { name:'Nivo 3 - Dvorac', theme:'castle', len:4400, boss:4000,
+    segs:[[0,800],[920,1500],[1620,2300],[2420,3000],[3120,4400]],
+    plats:[[350,370,140],[1000,370,150],[1180,290,120],
+           [1750,370,160],[1950,290,130],[2550,370,160],[2750,290,120]],
+    checkpoints:[40,940,1640,2440,3140],
+    doorX:4300,
+    enemies:[
+      [560,G,420,790],[1050,G,940,1200],[1380,G,1250,1490],
+      [1700,G,1640,1880],[2100,G,1950,2290],[2600,G,2440,2750],[2900,G,2780,2990]
+    ],
+    archers:[
+      [760,G],[1220,290],[1480,G],[2260,G],[2600,370],[2980,G]
+    ],
+    clear:[] }
+];
+
+// ---------- STANJE ----------
+let state = 'start';   // start | play | win | dead
+let keys = {};
+let player, enemies, mace, cam, score, t = 0, lastCheckpoint;
+let curLevel = 0, levelStartScore = 0, LEN, platforms, checkpoints, door, theme;
+let archers = [], arrows = [], sparks = [];
+let boss = null, banner = {text:'', t:0};
+
+// ---------- BOSS: Musa Kesedzija (tri srca = tri faze) ----------
+const ARENA_L = 3450, ARENA_R = 4290;
+function makeBoss(x) {
+  return {x, y:G-92, w:60, h:92, hp:18, max:18, dir:-1, st:'idle', t:0, dur:0, cd:1.6,
+          flash:0, inv:0, active:false, dead:false, phase:1, hitDone:false, shots:0};
+}
+const bossHittable = () => boss && boss.active && !boss.dead;
+function say(text) { banner = {text, t:2.8}; }
+function enterBoss(st, dur) { boss.st = st; boss.t = 0; boss.dur = dur || 0; boss.hitDone = false; boss.shots = 0; }
+function hurtPlayer(fromX, kx, ky) {
+  const p = player;
+  p.hp--; p.inv = 1.2; p.kb = 0.2;
+  p.vx = (p.x + p.w/2 < fromX ? -1 : 1) * kx; p.vy = -ky; p.onGround = false;
+  if (p.hp <= 0) state = 'dead';
+}
+function hurtBoss(d) {
+  if (boss.inv > 0) return;
+  boss.hp = Math.max(0, boss.hp - d); boss.flash = .15; boss.inv = .25;
+  addSparks(boss.x + boss.w/2, boss.y + 40);
+  if (boss.hp <= 0) {
+    boss.dead = true; arrows = []; score += 1000;
+    say('Musa Kesedzija je pobedjen! Vrata su otvorena.');
+    return;
+  }
+  const ph = boss.hp > 12 ? 1 : boss.hp > 6 ? 2 : 3;
+  if (ph > boss.phase) {
+    boss.phase = ph; arrows = []; enterBoss('stun', 1.1);
+    say(ph === 2 ? 'Prvo srce pobedjeno! Musa baca koplja!' : 'Drugo srce pobedjeno! Musa jurisa!');
+  }
+}
+function updateBoss(dt) {
+  if (!boss) return;
+  banner.t -= dt;
+  const b = boss, p = player;
+  if (!b.active) {
+    if (!b.dead && p.x > 3600) { b.active = true; say('Musa Kesedzija - covek sa tri srca!'); enterBoss('intro', 1.4); }
+    return;
+  }
+  if (p.x < ARENA_L) { p.x = ARENA_L; if (p.vx < 0) p.vx = 0; }
+  if (b.dead) return;
+  b.flash -= dt; b.inv -= dt; b.t += dt;
+  const cxb = b.x + b.w/2, dxp = (p.x + p.w/2) - cxb, adx = Math.abs(dxp);
+  const faceP = dxp > 0 ? 1 : -1;
+  const spd = [0, 70, 90, 110][b.phase], baseCd = [0, 1.7, 1.3, 0.9][b.phase];
+  const backToWalk = () => { enterBoss('walk'); b.cd = baseCd; };
+
+  switch (b.st) {
+    case 'intro': case 'stun':
+      if (b.t >= b.dur) backToWalk();
+      break;
+    case 'walk': {
+      b.dir = faceP;
+      if (adx > 70) b.x += faceP * spd * dt;
+      b.cd -= dt;
+      if (b.cd <= 0) {
+        const r = Math.random();
+        if (adx < 130) enterBoss('slash');
+        else if (b.phase >= 3 && r < .45) enterBoss('charge');
+        else if (b.phase >= 2 && r < .85) enterBoss('throw');
+        else b.cd = .4;
+      }
+      break;
+    }
+    case 'slash': {
+      if (b.t < .3) b.dir = faceP;
+      if (b.t >= .45 && b.t < .62 && !b.hitDone) {
+        const hb = {x: b.dir > 0 ? b.x + b.w - 6 : b.x - 86, y: b.y + 8, w: 92, h: 76};
+        if (p.inv <= 0 && overlap(hb, p)) {
+          b.hitDone = true;
+          if (p.shield && overlap(hb, shieldBox())) addSparks(p.x + p.w/2 + b.dir*20, p.y + 24);
+          else hurtPlayer(cxb, 360, 300);
+        }
+      }
+      if (b.t >= .85) backToWalk();
+      break;
+    }
+    case 'throw': {
+      if (b.t < .3) b.dir = faceP;
+      const n = b.phase >= 3 ? 2 : 1, times = [.45, .85];
+      if (b.shots < n && b.t >= times[b.shots]) {
+        arrows.push({x: b.dir > 0 ? b.x + b.w + 10 : b.x - 10, y: b.y + 50, vx: b.dir * 520, life: 3, jav: true});
+        b.shots++;
+      }
+      if (b.t >= .75 + (n - 1) * .4) backToWalk();
+      break;
+    }
+    case 'charge': {
+      if (b.t < .5) b.dir = faceP;
+      if (b.t >= .8) {
+        b.x += b.dir * 600 * dt;
+        if (!b.hitDone && p.inv <= 0 && overlap(b, p)) {
+          if (p.shield && p.face === -b.dir) {
+            // blokiran stitom - Musa se zaledi i dobija stetu
+            addSparks(cxb + b.dir*30, p.y + 24);
+            hurtBoss(2);
+            if (!b.dead) enterBoss('stun', 1.6);
+            break;
+          }
+          b.hitDone = true; hurtPlayer(cxb, 420, 350);
+        }
+        if (b.x <= ARENA_L + 10 || b.x + b.w >= ARENA_R) { addSparks(cxb + b.dir*30, b.y + 60); enterBoss('stun', 1.0); }
+      }
+      break;
+    }
+  }
+  b.x = Math.max(ARENA_L + 10, Math.min(ARENA_R - b.w, b.x));
+
+  // dodir tela
+  if (['walk', 'slash', 'throw'].includes(b.st) && p.inv <= 0 && overlap(b, p)) {
+    if (p.shield && overlap(shieldBox(), b)) { addSparks(cxb, p.y + 24); b.x -= faceP * 10; }
+    else hurtPlayer(cxb, 300, 280);
+  }
+}
+
+function loadLevel(i, keepPlayer) {
+  curLevel = i;
+  const L = LEVELS[i];
+  LEN = L.len; theme = L.theme;
+  platforms = [];
+  L.segs.forEach(([a,b]) => platforms.push({x:a, y:GROUND_Y, w:b-a, h:80, ground:true}));
+  L.plats.forEach(([x,y,w]) => platforms.push({x, y, w, h:18}));
+  checkpoints = L.checkpoints.slice();
+  door = {x: L.doorX, y: GROUND_Y - 100, w: 64, h: 100};
+  enemies = L.enemies.map(([x,y,minX,maxX]) => ({
+    x, y:y-52, w:32, h:52, minX, maxX, dir: Math.random()<.5?-1:1,
+    hp:2, flash:0, kb:0, vx:0, phase:Math.random()*6
+  }));
+  archers = L.archers.map(([x,y]) => ({
+    x, y:y-52, w:32, h:52, hp:2, flash:0, kb:0, vx:0, dir:-1,
+    cd:1 + Math.random()*1.5, charging:false
+  }));
+  arrows = []; sparks = [];
+  boss = L.boss ? makeBoss(L.boss) : null; banner = {text:'', t:0};
+  mace ={active:false, x:0, y:0, dir:1, mode:'out', dist:0, hit:new Set(), rot:0};
+  if (!keepPlayer || !player) {
+    player = {x:40, y:GROUND_Y-50, w:30, h:50, vx:0, vy:0, face:1, onGround:false,
+              hp:5, inv:0, swing:0, swingCd:0, swingHit:new Set(), kb:0, coyote:0, shield:false};
+    score = 0;
+  } else {
+    player.x = 40; player.y = GROUND_Y-50; player.vx = player.vy = 0;
+    player.inv = 0; player.kb = 0; player.swing = 0; player.face = 1;
+    player.crouch = false; player.h = 50;
+    player.hp = Math.min(5, player.hp + 2);   // nagrada za zavrsen nivo
+  }
+  cam = 0; lastCheckpoint = checkpoints[0]; levelStartScore = score;
+}
+function reset() { loadLevel(0, false); }
+reset();
+
+function addSparks(x, y) {
+  for (let i = 0; i < 8; i++)
+    sparks.push({x, y, vx:(Math.random()-.5)*320, vy:-Math.random()*220, life:.35});
+}
+
+// ---------- INPUT ----------
+addEventListener('keydown', e => {
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space'].includes(e.code)) e.preventDefault();
+  if (e.repeat) return;
+  keys[e.code] = true;
+  if (e.code === 'Enter') {
+    if (state === 'levelclear') { loadLevel(curLevel + 1, true); state = 'play'; }
+    else if (state === 'dead') {
+      const s = levelStartScore; loadLevel(curLevel, false); score = s; levelStartScore = s; state = 'play';
+    }
+    else if (state !== 'play') { reset(); state = 'play'; }
+  }
+  if (state === 'play') {
+    if (e.code === 'KeyJ' || e.code === 'KeyZ') swordAttack();
+    if (e.code === 'KeyK' || e.code === 'KeyX') throwMace();
+  }
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+
+const left  = () => keys.KeyA || keys.ArrowLeft;
+const right = () => keys.KeyD || keys.ArrowRight;
+const jumpK = () => keys.KeyW || keys.ArrowUp || keys.Space;
+const downK = () => keys.KeyS || keys.ArrowDown;
+const isShielding = () => !!(keys.KeyL || keys.KeyC || keys.ShiftLeft || keys.ShiftRight)
+                          && state === 'play' && player.kb <= 0;
+// stit je ispred Marka (u smeru u koji gleda)
+function shieldBox() {
+  const p = player;
+  const y = p.y + (p.crouch ? 2 : 4), h = p.h - (p.crouch ? 6 : 10);
+  return p.face > 0 ? {x:p.x+22, y, w:16, h} : {x:p.x-8, y, w:16, h};
+}
+
+// ---------- POMOCNO ----------
+const overlap = (a,b) => a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y;
+
+function swordAttack() {
+  if (player.swing > 0 || player.swingCd > 0 || isShielding()) return;
+  player.swing = 0.22; player.swingCd = 0.12; player.swingHit.clear();
+}
+function throwMace() {
+  if (mace.active || isShielding()) return;
+  mace.active = true; mace.mode = 'out'; mace.dist = 0; mace.dir = player.face;
+  mace.x = player.x + player.w/2 + player.face*18; mace.y = player.y + player.h * 0.45;
+  mace.hit.clear();
+}
+function swordBox() {
+  const f = player.face;
+  return {x: f>0 ? player.x+player.w : player.x-58, y: player.y + (player.crouch ? 2 : 6), w:58, h: player.crouch ? 22 : 34};
+}
+function hurtEnemy(en, dir) {
+  en.hp--; en.flash = 0.15; en.kb = 0.18; en.vx = dir*260;
+  if (en.hp <= 0) { en.dead = true; score += 100; }
+}
+
+// ---------- UPDATE ----------
+function update(dt) {
+  t += dt;
+  const p = player;
+  p.shield = isShielding();
+
+  // cucanje: drzi S / strelicu dole (stajanje samo ako ima mesta iznad glave)
+  const wantCrouch = !!downK() && !jumpK() && p.onGround && p.kb <= 0;
+  if (wantCrouch && !p.crouch) { p.crouch = true; p.y += 22; p.h = 28; }
+  else if (!wantCrouch && p.crouch) {
+    const up = {x:p.x, y:p.y - 22, w:p.w, h:50};
+    if (!platforms.some(pl => overlap(up, pl))) { p.crouch = false; p.y -= 22; p.h = 50; }
+  }
+
+  // kretanje
+  if (p.kb > 0) { p.kb -= dt; }
+  else {
+    let dir = (right()?1:0) - (left()?1:0);
+    p.vx = dir * (p.crouch ? 80 : p.shield ? 120 : 250);
+    if (dir) p.face = dir;
+  }
+  p.vy += 1800 * dt;
+  if (p.vy > 1000) p.vy = 1000;
+
+  p.coyote -= dt;
+  if (jumpK() && (p.onGround || p.coyote > 0)) { p.vy = -650; p.onGround = false; p.coyote = 0; }
+  if (!jumpK() && p.vy < -200) p.vy += 2400 * dt;   // kratak skok
+
+  // X
+  p.x += p.vx * dt;
+  for (const pl of platforms) if (overlap(p, pl)) {
+    if (p.vx > 0) p.x = pl.x - p.w; else if (p.vx < 0) p.x = pl.x + pl.w;
+  }
+  if (p.x < 0) p.x = 0;
+  if (p.x > LEN - p.w) p.x = LEN - p.w;
+  // Y
+  p.y += p.vy * dt;
+  const wasGround = p.onGround; p.onGround = false;
+  for (const pl of platforms) if (overlap(p, pl)) {
+    if (p.vy > 0) { p.y = pl.y - p.h; p.vy = 0; p.onGround = true; }
+    else if (p.vy < 0) { p.y = pl.y + pl.h; p.vy = 0; }
+  }
+  if (wasGround && !p.onGround && p.vy >= 0) p.coyote = 0.1;
+
+  // checkpoint
+  for (const c of checkpoints) if (p.x > c && p.onGround) lastCheckpoint = Math.max(lastCheckpoint, c);
+
+  // pad u provaliju
+  if (p.y > H + 200) {
+    p.hp--; p.inv = 1.2;
+    p.x = lastCheckpoint; p.y = GROUND_Y - 60; p.vx = p.vy = 0;
+    if (p.hp <= 0) state = 'dead';
+  }
+
+  p.inv -= dt; p.swing -= dt; p.swingCd -= dt;
+
+  // mac
+  if (p.swing > 0) {
+    const box = swordBox();
+    if (bossHittable() && !p.swingHit.has(boss) && overlap(box, boss)) { p.swingHit.add(boss); hurtBoss(1); }
+    for (const en of enemies.concat(archers)) if (!en.dead && !p.swingHit.has(en) && overlap(box, en)) {
+      p.swingHit.add(en); hurtEnemy(en, p.face);
+    }
+  }
+
+  // buzdovan
+  if (mace.active) {
+    mace.rot += dt * 18;
+    const pcx = p.x + p.w/2, pcy = p.y + p.h/2;
+    if (mace.mode === 'out') {
+      const step = 620 * dt;
+      mace.x += mace.dir * step; mace.dist += step;
+      let blocked = false;
+      for (const pl of platforms) if (mace.x > pl.x && mace.x < pl.x+pl.w && mace.y > pl.y && mace.y < pl.y+pl.h) blocked = true;
+      if (mace.dist >= 320 || blocked) { mace.mode = 'back'; mace.hit.clear(); }
+    } else {
+      const dx = pcx - mace.x, dy = pcy - mace.y, d = Math.hypot(dx, dy);
+      if (d < 22) mace.active = false;
+      else { const s = 720 * dt; mace.x += dx/d * s; mace.y += dy/d * s; }
+    }
+    const mb = {x: mace.x-16, y: mace.y-16, w:32, h:32};
+    if (bossHittable() && !mace.hit.has(boss) && overlap(mb, boss)) { mace.hit.add(boss); hurtBoss(1); }
+    for (const en of enemies.concat(archers)) if (!en.dead && !mace.hit.has(en) && overlap(mb, en)) {
+      mace.hit.add(en); hurtEnemy(en, mace.mode === 'out' ? mace.dir : -mace.dir);
+    }
+  }
+
+  // neprijatelji
+  for (const en of enemies) {
+    if (en.dead) continue;
+    en.flash -= dt;
+    if (en.kb > 0) { en.kb -= dt; en.x += en.vx * dt; }
+    else {
+      const dxp = (p.x + p.w/2) - (en.x + en.w/2);
+      const near = Math.abs(dxp) < 260 && Math.abs(p.y - en.y) < 90;
+      if (near) en.dir = dxp > 0 ? 1 : -1;
+      en.x += en.dir * (near ? 95 : 55) * dt;
+    }
+    if (en.x < en.minX) { en.x = en.minX; en.dir = 1; }
+    if (en.x + en.w > en.maxX) { en.x = en.maxX - en.w; en.dir = -1; }
+    if (p.inv <= 0 && overlap(p, en)) {
+      if (p.shield && overlap(shieldBox(), en)) {
+        // blokirano stitom - neprijatelj se odbija
+        en.kb = 0.15; en.vx = (en.x < p.x ? -1 : 1) * 240;
+        addSparks(en.x + en.w/2, p.y + 24);
+      } else {
+        p.hp--; p.inv = 1.2; p.kb = 0.2;
+        p.vx = (p.x < en.x ? -1 : 1) * 320; p.vy = -320; p.onGround = false;
+        if (p.hp <= 0) state = 'dead';
+      }
+    }
+  }
+  enemies = enemies.filter(e => !e.dead);
+
+  updateBoss(dt);
+
+  // strelci
+  for (const ar of archers) {
+    if (ar.dead) continue;
+    ar.flash -= dt;
+    const dxp = (p.x + p.w/2) - (ar.x + ar.w/2);
+    ar.dir = dxp > 0 ? 1 : -1;
+    const inRange = Math.abs(dxp) < 560 && Math.abs((p.y + 25) - (ar.y + 26)) < 140;
+    ar.charging = inRange && ar.cd < 0.5;
+    if (inRange) {
+      ar.cd -= dt;
+      if (ar.cd <= 0) {
+        ar.cd = 2.2;
+        arrows.push({x: ar.dir > 0 ? ar.x + ar.w + 12 : ar.x - 12, y: ar.y + 16, vx: ar.dir * 430, life: 3});
+      }
+    }
+  }
+  archers = archers.filter(a => !a.dead);
+
+  // strele
+  for (const a of arrows) {
+    a.x += a.vx * dt; a.life -= dt;
+    const ab = {x: a.x - 14, y: a.y - 3, w: 28, h: 6};
+    if (platforms.some(pl => overlap(ab, pl))) { a.life = 0; continue; }
+    if (p.swing > 0 && overlap(ab, swordBox())) { a.life = 0; addSparks(a.x, a.y); continue; }
+    if (mace.active && Math.hypot(mace.x - a.x, mace.y - a.y) < 26) { a.life = 0; addSparks(a.x, a.y); continue; }
+    if (p.shield && overlap(ab, shieldBox())) { a.life = 0; addSparks(a.x, a.y); continue; }
+    if (p.inv <= 0 && overlap(ab, p)) {
+      a.life = 0; p.hp--; p.inv = 1.2; p.kb = 0.15;
+      p.vx = -Math.sign(a.vx) * 220; p.vy = -200; p.onGround = false;
+      if (p.hp <= 0) state = 'dead';
+    }
+  }
+  arrows = arrows.filter(a => a.life > 0 && a.x > -50 && a.x < LEN + 50);
+
+  // iskre
+  for (const s of sparks) { s.x += s.vx*dt; s.y += s.vy*dt; s.vy += 700*dt; s.life -= dt; }
+  sparks = sparks.filter(s => s.life > 0);
+
+  // vrata
+  if (state === 'play' && overlap(p, door) && (!boss || boss.dead)) state =(curLevel < LEVELS.length - 1) ? 'levelclear' : 'win';
+
+  cam = Math.max(0, Math.min(LEN - W, p.x + p.w/2 - W/2));
+}
+
+// ---------- CRTANJE ----------
+function drawPine(x, base, w, h) {
+  ctx.fillRect(x - 6, base - h*0.2, 12, h*0.2);
+  for (let j = 0; j < 3; j++) {
+    const ty = base - h*0.2 - j*h*0.27, tw = w*(1 - j*0.25);
+    ctx.beginPath(); ctx.moveTo(x - tw/2, ty); ctx.lineTo(x + tw/2, ty); ctx.lineTo(x, ty - h*0.4); ctx.fill();
+  }
+}
+
+function drawForestBG() {
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0b1a1f'); g.addColorStop(.6,'#1d3b33'); g.addColorStop(1,'#2e5a3c');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  // mesec
+  ctx.fillStyle = '#e8f0d0'; ctx.beginPath(); ctx.arc(780,90,34,0,7); ctx.fill();
+  ctx.fillStyle = 'rgba(232,240,208,.12)'; ctx.beginPath(); ctx.arc(780,90,60,0,7); ctx.fill();
+  // borovi u slojevima (paralaksa)
+  const layers = [
+    {k:.2,  sp:110, col:'#143a30', h:200, w:70},
+    {k:.45, sp:130, col:'#0f2c25', h:260, w:90},
+    {k:.7,  sp:170, col:'#0a201b', h:330, w:110}
+  ];
+  for (const L of layers) {
+    ctx.fillStyle = L.col;
+    const first = Math.floor(cam * L.k / L.sp) - 1, n = Math.ceil(W / L.sp) + 3;
+    for (let i = first; i < first + n; i++) {
+      const sx = i * L.sp - cam * L.k;
+      const hh = L.h * (0.8 + (Math.abs(i * 7919) % 10) / 25);
+      drawPine(sx, GROUND_Y + 20, L.w, hh);
+    }
+  }
+  // magla
+  const f = ctx.createLinearGradient(0, 330, 0, GROUND_Y);
+  f.addColorStop(0, 'rgba(160,200,180,0)'); f.addColorStop(1, 'rgba(160,200,180,.18)');
+  ctx.fillStyle = f; ctx.fillRect(0, 330, W, GROUND_Y - 330);
+}
+
+function drawCastleBG() {
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0e0c18'); g.addColorStop(.7,'#241c2e'); g.addColorStop(1,'#3a2e3e');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  // daleke kule
+  ctx.fillStyle = '#17131f';
+  const t0 = Math.floor(cam*.2/260) - 1;
+  for (let i = t0; i < t0 + 6; i++) {
+    const sx = i*260 - cam*.2, h = 180 + (Math.abs(i*7919) % 5) * 30;
+    ctx.fillRect(sx, GROUND_Y+20-h, 90, h);
+    for (let k = 0; k < 4; k++) ctx.fillRect(sx + k*24, GROUND_Y+20-h-12, 14, 12);
+  }
+  // zid sa lucnim prozorima i barjacima
+  const sp = 240, kk = .5, first = Math.floor(cam*kk/sp) - 1;
+  for (let i = first; i < first + Math.ceil(W/sp) + 3; i++) {
+    const sx = i*sp - cam*kk;
+    ctx.fillStyle = '#2a2234'; ctx.fillRect(sx, 120, 150, GROUND_Y+20-120);
+    ctx.fillStyle = '#120e1c';
+    ctx.beginPath(); ctx.moveTo(sx+40,310); ctx.lineTo(sx+40,230); ctx.arc(sx+75,230,35,Math.PI,0); ctx.lineTo(sx+110,310); ctx.fill();
+    ctx.fillStyle = 'rgba(110,130,210,.22)';
+    ctx.beginPath(); ctx.moveTo(sx+48,310); ctx.lineTo(sx+48,232); ctx.arc(sx+75,232,27,Math.PI,0); ctx.lineTo(sx+102,310); ctx.fill();
+    if (i % 2 === 0) {
+      ctx.fillStyle = '#7a1624'; ctx.fillRect(sx+60,130,30,100);
+      ctx.beginPath(); ctx.moveTo(sx+60,230); ctx.lineTo(sx+75,250); ctx.lineTo(sx+90,230); ctx.fill();
+      ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(sx+75,170,9,.6,5.7); ctx.stroke();
+    }
+  }
+  // baklje
+  for (let x = 300; x < LEN; x += 450) {
+    const sx = x - cam; if (sx < -80 || sx > W + 80) continue;
+    const r = 8 + Math.sin(t*12 + x)*2;
+    const gl = ctx.createRadialGradient(sx, 326, 4, sx, 326, 90);
+    gl.addColorStop(0, 'rgba(255,160,50,.35)'); gl.addColorStop(1, 'rgba(255,160,50,0)');
+    ctx.fillStyle = gl; ctx.fillRect(sx - 90, 236, 180, 180);
+    ctx.fillStyle = '#4a3a2a'; ctx.fillRect(sx-3, 332, 6, 26);
+    ctx.fillStyle = '#ff8a20'; ctx.beginPath(); ctx.arc(sx, 326, r, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffe27a'; ctx.beginPath(); ctx.arc(sx, 328, r*.5, 0, 7); ctx.fill();
+  }
+}
+
+function drawBackground() {
+  if (theme === 'forest') { drawForestBG(); return; }
+  if (theme === 'castle') { drawCastleBG(); return; }
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#1e2a5a'); g.addColorStop(.6,'#e0875a'); g.addColorStop(1,'#f2c27a');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  // sunce
+  ctx.fillStyle = '#ffe9a8'; ctx.beginPath(); ctx.arc(700,330,60,0,7); ctx.fill();
+  // brda (paralaksa)
+  for (let layer = 0; layer < 2; layer++) {
+    const k = layer ? .5 : .25;
+    ctx.fillStyle = layer ? '#4a3a52' : '#6b4a5e';
+    ctx.beginPath(); ctx.moveTo(0,H);
+    for (let x = 0; x <= W+40; x += 40) {
+      const wx = x + cam*k;
+      ctx.lineTo(x, 380 + layer*40 - Math.abs(Math.sin(wx*0.004 + layer*2))*110 - Math.sin(wx*0.013)*18);
+    }
+    ctx.lineTo(W,H); ctx.fill();
+  }
+}
+
+function drawPlatforms() {
+  for (const pl of platforms) {
+    if (pl.x+pl.w < cam || pl.x > cam+W) continue;
+    // paleta: [zemlja, platforma, vrh zemlje, vrh platforme]
+    const pal = {hills:['#5a3b2a','#7a5a3a','#3f7a3a','#9a7a4a'],
+                 forest:['#33261b','#4d3a28','#2d5a30','#3a6a3a'],
+                 castle:['#3b3744','#4a4558','#57516a','#6b6580']}[theme];
+    ctx.fillStyle = pl.ground ? pal[0] : pal[1];
+    ctx.fillRect(pl.x, pl.y, pl.w, pl.h);
+    ctx.fillStyle = pl.ground ? pal[2] : pal[3];
+    ctx.fillRect(pl.x, pl.y, pl.w, 10);
+    if (theme === 'castle') {
+      ctx.strokeStyle = 'rgba(0,0,0,.3)'; ctx.lineWidth = 2;
+      for (let yy = pl.y + 24; yy < pl.y + pl.h; yy += 14) {
+        ctx.beginPath(); ctx.moveTo(pl.x, yy); ctx.lineTo(pl.x + pl.w, yy); ctx.stroke();
+      }
+    }
+  }
+}
+
+function drawDoor() {
+  const d = door;
+  ctx.fillStyle = '#3a2410'; ctx.fillRect(d.x-8, d.y-8, d.w+16, d.h+8);
+  ctx.beginPath(); ctx.arc(d.x+d.w/2, d.y-8, d.w/2+8, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#7a4a22'; ctx.fillRect(d.x, d.y, d.w, d.h);
+  ctx.beginPath(); ctx.arc(d.x+d.w/2, d.y, d.w/2, Math.PI, 0); ctx.fill();
+  ctx.strokeStyle = '#4a2c12'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(d.x+d.w/2, d.y-d.w/2); ctx.lineTo(d.x+d.w/2, d.y+d.h); ctx.stroke();
+  ctx.fillStyle = '#ffd34d'; ctx.beginPath(); ctx.arc(d.x+d.w/2+10, d.y+55, 4, 0, 7); ctx.fill();
+}
+
+function drawPlayer() {
+  const real = player;
+  const p = real.crouch ? Object.assign({}, real, {y: real.y - 22}) : real;
+  const feet = p.y + 50;
+  ctx.save();
+  if (real.crouch) { ctx.translate(0, feet); ctx.scale(1, .62); ctx.translate(0, -feet); }
+  drawPlayerBody(p);
+  ctx.restore();
+}
+function drawPlayerBody(p) {
+  if (p.inv > 0 && Math.floor(t*20) % 2 === 0) return;
+  const f = p.face, cx = p.x + p.w/2;
+  ctx.save(); ctx.translate(cx, 0); ctx.scale(f, 1); ctx.translate(-cx, 0);
+  const walk = p.onGround && Math.abs(p.vx) > 10 ? Math.sin(t*16)*5 : 0;
+  // plast
+  ctx.fillStyle = '#b3202a';
+  ctx.beginPath(); ctx.moveTo(p.x+6, p.y+16); ctx.lineTo(p.x-8-Math.abs(p.vx)*0.02, p.y+44); ctx.lineTo(p.x+8, p.y+40); ctx.fill();
+  // noge
+  ctx.fillStyle = '#2a2a3a';
+  ctx.fillRect(p.x+6+walk, p.y+36, 8, 14); ctx.fillRect(p.x+17-walk, p.y+36, 8, 14);
+  // telo
+  ctx.fillStyle = '#2f5fd0'; ctx.fillRect(p.x+5, p.y+16, 22, 22);
+  ctx.fillStyle = '#ffd34d'; ctx.fillRect(p.x+5, p.y+30, 22, 4);
+  // glava
+  ctx.fillStyle = '#f1c6a0'; ctx.fillRect(p.x+8, p.y+3, 16, 14);
+  ctx.fillStyle = '#222'; ctx.fillRect(p.x+18, p.y+8, 3, 3);
+  // subara i brkovi
+  ctx.fillStyle = '#5a4a3a'; ctx.fillRect(p.x+6, p.y-6, 20, 11);
+  ctx.fillStyle = '#7a6a58'; ctx.fillRect(p.x+5, p.y+2, 22, 3);
+  ctx.fillStyle = '#b3202a'; ctx.fillRect(p.x+10, p.y-9, 12, 4);
+  ctx.fillStyle = '#222'; ctx.fillRect(p.x+16, p.y+12, 9, 3);
+  // mac
+  if (p.swing > 0) {
+    const a = -1.2 + (1 - p.swing/0.22) * 2.4;
+    ctx.save(); ctx.translate(p.x+24, p.y+24); ctx.rotate(a);
+    ctx.fillStyle = '#d8dde6'; ctx.fillRect(0,-3,56,6);
+    ctx.fillStyle = '#ffd34d'; ctx.fillRect(-4,-8,6,16);
+    ctx.fillStyle = 'rgba(255,255,255,.35)';
+    ctx.beginPath(); ctx.arc(0,0,56,-0.6,0.6); ctx.lineTo(0,0); ctx.fill();
+    ctx.restore();
+  } else {
+    ctx.fillStyle = '#d8dde6'; ctx.fillRect(p.x+24, p.y+18, 5, 22);
+    ctx.fillStyle = '#ffd34d'; ctx.fillRect(p.x+21, p.y+30, 11, 3);
+  }
+  // stit
+  if (p.shield) drawShieldShape(p.x + 22, p.y + 4, 16, 40);
+  else drawShieldShape(p.x + 9, p.y + 22, 11, 22);
+  // buzdovan u ruci (ako nije bacen)
+  if (!mace.active) {
+    ctx.save(); ctx.translate(p.x + 2, p.y + 28); ctx.rotate(-Math.PI/2 - 0.3);
+    drawMaceModel(0.7);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+// Buzdovan: duga tamna drska sa rebrastim rukohvatom, petljom na kraju
+// i bodljikavom metalnom kuglom. Crta se duz +x ose (glava desno).
+function drawMaceModel(s) {
+  ctx.save(); ctx.scale(s, s);
+  // drska
+  ctx.fillStyle = '#26262b'; ctx.fillRect(-34, -3.5, 50, 7);
+  // rebrasti rukohvat
+  ctx.fillStyle = '#3d3d45';
+  for (let x = -32; x < -6; x += 5) ctx.fillRect(x, -4.5, 2.5, 9);
+  // krst/stitnik
+  ctx.fillStyle = '#1a1a1e'; ctx.fillRect(-8, -7, 3, 14);
+  // petlja na kraju drske
+  ctx.strokeStyle = '#8a8f99'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.ellipse(-39, 0, 5, 3.5, 0, 0, 7); ctx.stroke();
+  // bodlje
+  ctx.fillStyle = '#15151a';
+  for (let i = 0; i < 8; i++) {
+    ctx.save(); ctx.translate(24, 0); ctx.rotate(i * Math.PI / 4);
+    ctx.beginPath(); ctx.moveTo(9, -4); ctx.lineTo(19, 0); ctx.lineTo(9, 4); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  // kugla
+  const g = ctx.createRadialGradient(20, -5, 2, 24, 0, 14);
+  g.addColorStop(0, '#9aa0aa'); g.addColorStop(1, '#2c2e35');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(24, 0, 12, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function drawMace() {
+  if (!mace.active) return;
+  ctx.save(); ctx.translate(mace.x, mace.y); ctx.rotate(mace.rot * mace.dir);
+  drawMaceModel(0.9);
+  ctx.restore();
+}
+
+function drawEnemy(en) {
+  const f = en.dir, cx = en.x + en.w/2;
+  ctx.save(); ctx.translate(cx,0); ctx.scale(f,1); ctx.translate(-cx,0);
+  const walk = Math.sin(t*10 + en.phase)*4;
+  const flash = en.flash > 0;
+  // noge
+  ctx.fillStyle = '#3a2a1a';
+  ctx.fillRect(en.x+6+walk, en.y+38, 8, 14); ctx.fillRect(en.x+18-walk, en.y+38, 8, 14);
+  // telo
+  ctx.fillStyle = flash ? '#fff' : '#a3262a'; ctx.fillRect(en.x+4, en.y+16, 24, 24);
+  ctx.fillStyle = '#e8d9a8'; ctx.fillRect(en.x+4, en.y+30, 24, 4);
+  // glava
+  ctx.fillStyle = '#e0b48a'; ctx.fillRect(en.x+8, en.y+6, 16, 12);
+  ctx.fillStyle = '#222'; ctx.fillRect(en.x+18, en.y+10, 3, 3);
+  ctx.fillRect(en.x+14, en.y+14, 10, 2); // brkovi
+  // turban
+  ctx.fillStyle = flash ? '#fff' : '#f3efe6';
+  ctx.beginPath(); ctx.ellipse(en.x+16, en.y+4, 14, 9, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#c33'; ctx.fillRect(en.x+15, en.y-8, 2, 6);
+  // kriva sablja
+  ctx.strokeStyle = '#d8dde6'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(en.x+28, en.y+26); ctx.quadraticCurveTo(en.x+48, en.y+16, en.x+44, en.y-2); ctx.stroke();
+  ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(en.x+26, en.y+27); ctx.lineTo(en.x+32, en.y+25); ctx.stroke();
+  ctx.restore();
+  // zdravlje
+  if (en.hp < 2) { ctx.fillStyle = '#000'; ctx.fillRect(en.x, en.y-16, 32, 4);
+    ctx.fillStyle = '#e33'; ctx.fillRect(en.x, en.y-16, 32*en.hp/2, 4); }
+}
+
+function drawShieldShape(x, y, w, h) {
+  ctx.beginPath();
+  ctx.moveTo(x, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + h*0.55);
+  ctx.lineTo(x + w/2, y + h); ctx.lineTo(x, y + h*0.55); ctx.closePath();
+  ctx.fillStyle = '#2f5fd0'; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = '#ffd34d'; ctx.stroke();
+  ctx.fillStyle = '#ffd34d'; ctx.beginPath(); ctx.arc(x + w/2, y + h*0.38, w*0.22, 0, 7); ctx.fill();
+}
+
+function drawArcher(ar) {
+  const cx = ar.x + ar.w/2;
+  ctx.save(); ctx.translate(cx, 0); ctx.scale(ar.dir, 1); ctx.translate(-cx, 0);
+  const fl = ar.flash > 0;
+  // noge
+  ctx.fillStyle = '#3a2a1a';
+  ctx.fillRect(ar.x+7, ar.y+38, 8, 14); ctx.fillRect(ar.x+18, ar.y+38, 8, 14);
+  // telo
+  ctx.fillStyle = fl ? '#fff' : '#1f6a5a'; ctx.fillRect(ar.x+4, ar.y+16, 24, 24);
+  ctx.fillStyle = '#d9b34a'; ctx.fillRect(ar.x+4, ar.y+30, 24, 4);
+  // glava
+  ctx.fillStyle = '#e0b48a'; ctx.fillRect(ar.x+8, ar.y+6, 16, 12);
+  ctx.fillStyle = '#222'; ctx.fillRect(ar.x+18, ar.y+10, 3, 3); ctx.fillRect(ar.x+14, ar.y+14, 10, 2);
+  // turban
+  ctx.fillStyle = fl ? '#fff' : '#f3efe6';
+  ctx.beginPath(); ctx.ellipse(ar.x+16, ar.y+4, 14, 9, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#c33'; ctx.fillRect(ar.x+15, ar.y-8, 2, 6);
+  // luk
+  const bx = ar.x + 30, by = ar.y + 16, r = 18;
+  ctx.strokeStyle = '#6b4a2a'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(bx, by, r, -1.2, 1.2); ctx.stroke();
+  const sx = bx + r*Math.cos(1.2), sy1 = by - r*Math.sin(1.2), sy2 = by + r*Math.sin(1.2);
+  const pull = ar.charging ? 14 : 0;
+  ctx.strokeStyle = '#ddd'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(sx, sy1); ctx.lineTo(sx - pull, by); ctx.lineTo(sx, sy2); ctx.stroke();
+  if (ar.charging) {
+    ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(sx - pull, by); ctx.lineTo(bx + r + 6, by); ctx.stroke();
+  }
+  ctx.restore();
+  // zdravlje
+  if (ar.hp < 2) { ctx.fillStyle = '#000'; ctx.fillRect(ar.x, ar.y-16, 32, 4);
+    ctx.fillStyle = '#e33'; ctx.fillRect(ar.x, ar.y-16, 32*ar.hp/2, 4); }
+}
+
+function drawBoss() {
+  if (!boss) return;
+  const b = boss, cx = b.x + b.w/2;
+  ctx.save();
+  if (b.dead) { ctx.translate(cx, b.y + b.h); ctx.rotate(b.dir * Math.PI/2); ctx.translate(-cx, -(b.y + b.h)); }
+  ctx.translate(cx, 0); ctx.scale(b.dir, 1); ctx.translate(-cx, 0);
+  const warn = !b.dead && ((b.st === 'charge' && b.t < .8) || (b.st === 'slash' && b.t < .45));
+  const fl = b.flash > 0;
+  const walk = b.st === 'walk' ? Math.sin(t*9)*5 : 0;
+  const X = b.x, Y = b.y + (b.st === 'stun' && !b.dead ? 5 : 0);
+  const armor = fl ? '#fff' : (warn && Math.floor(t*14) % 2 ? '#ff5a3a' : '#5a1620');
+  // plast
+  ctx.fillStyle = '#3b1f5a';
+  ctx.beginPath(); ctx.moveTo(X+14, Y+32); ctx.lineTo(X-14, Y+88); ctx.lineTo(X+16, Y+80); ctx.fill();
+  // cizme
+  ctx.fillStyle = '#1a1410';
+  ctx.fillRect(X+10+walk, Y+68, 16, 24); ctx.fillRect(X+32-walk, Y+68, 16, 24);
+  // telo
+  ctx.fillStyle = armor; ctx.fillRect(X+8, Y+30, 44, 40);
+  ctx.fillStyle = '#c9a227'; ctx.fillRect(X+8, Y+56, 44, 6); ctx.fillRect(X+26, Y+30, 8, 26);
+  // ramena
+  ctx.fillStyle = '#c9a227';
+  ctx.beginPath(); ctx.arc(X+10, Y+34, 10, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(X+50, Y+34, 10, 0, 7); ctx.fill();
+  // glava
+  ctx.fillStyle = '#e0b48a'; ctx.fillRect(X+18, Y+10, 24, 22);
+  ctx.fillStyle = '#111'; ctx.fillRect(X+32, Y+17, 4, 4); ctx.fillRect(X+24, Y+26, 20, 4);
+  // sisak sa siljkom + turban
+  ctx.fillStyle = fl ? '#fff' : '#c9a227';
+  ctx.beginPath(); ctx.moveTo(X+16, Y+14); ctx.lineTo(X+44, Y+14); ctx.lineTo(X+30, Y-16); ctx.fill();
+  ctx.fillStyle = fl ? '#fff' : '#f3efe6';
+  ctx.beginPath(); ctx.ellipse(X+30, Y+8, 22, 11, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#c33'; ctx.fillRect(X+28, Y-18, 4, 12);
+  ctx.fillStyle = '#ffd34d'; ctx.beginPath(); ctx.arc(X+30, Y+8, 4, 0, 7); ctx.fill();
+  // oruzje
+  ctx.save(); ctx.translate(X+50, Y+44);
+  if (b.st === 'throw' && !b.dead) {
+    ctx.rotate(-.5 - Math.min(b.t, .45)*.8);
+    ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(74, 0); ctx.stroke();
+    ctx.fillStyle = '#d0d4dc'; ctx.beginPath(); ctx.moveTo(86, 0); ctx.lineTo(72, -6); ctx.lineTo(72, 6); ctx.fill();
+  } else {
+    let a = -.5;
+    if (b.st === 'slash') a = b.t < .45 ? -.5 - (b.t/.45)*1.5 : b.t < .62 ? -2 + ((b.t - .45)/.17)*3.1 : 1.1;
+    ctx.rotate(a);
+    ctx.strokeStyle = '#d8dde6'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(52, -16, 88, 6); ctx.stroke();
+    ctx.fillStyle = '#ffd34d'; ctx.fillRect(-3, -9, 7, 18);
+  }
+  ctx.restore();
+  ctx.restore();
+  if (warn) {
+    ctx.fillStyle = '#ff4a3a'; ctx.font = 'bold 30px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('!', cx, b.y - 28); ctx.textAlign = 'left';
+  }
+}
+
+function drawDoorLock() {
+  const d = door;
+  ctx.fillStyle = 'rgba(10,6,20,.55)'; ctx.fillRect(d.x-8, d.y-40, d.w+16, d.h+40);
+  ctx.strokeStyle = '#777'; ctx.lineWidth = 5;
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath(); ctx.moveTo(d.x-8, d.y+10+i*32); ctx.lineTo(d.x+d.w+8, d.y+10+i*32); ctx.stroke();
+  }
+}
+
+function drawBossHUD() {
+  if (banner.t > 0) {
+    ctx.save(); ctx.globalAlpha = Math.min(1, banner.t); ctx.textAlign = 'center';
+    ctx.font = 'bold 26px Georgia, serif'; ctx.fillStyle = '#ffd34d';
+    ctx.fillText(banner.text, W/2, 130); ctx.restore();
+  }
+  if (!boss || !boss.active || boss.dead) return;
+  const bw = 120, gap = 14, x0 = W/2 - (bw*3 + gap*2)/2, y = 498;
+  ctx.textAlign = 'center'; ctx.fillStyle = '#fff'; ctx.font = 'bold 16px monospace';
+  ctx.fillText('MUSA KESEDZIJA - tri srca', W/2, y - 10);
+  for (let i = 0; i < 3; i++) {
+    const seg = Math.max(0, Math.min(6, boss.hp - (2 - i)*6)), x = x0 + i*(bw + gap);
+    ctx.fillStyle = '#000'; ctx.fillRect(x, y, bw, 14);
+    ctx.fillStyle = '#d33'; ctx.fillRect(x, y, bw*seg/6, 14);
+    ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 2; ctx.strokeRect(x, y, bw, 14);
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawArrow(a) {
+  const d = Math.sign(a.vx);
+  if (a.jav) { ctx.save(); ctx.translate(a.x, a.y); ctx.scale(1.6, 1.6); ctx.translate(-a.x, -a.y); }
+  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(a.x - 14*d, a.y); ctx.lineTo(a.x + 12*d, a.y); ctx.stroke();
+  ctx.fillStyle = '#d0d4dc';
+  ctx.beginPath(); ctx.moveTo(a.x + 16*d, a.y); ctx.lineTo(a.x + 9*d, a.y - 4); ctx.lineTo(a.x + 9*d, a.y + 4); ctx.fill();
+  ctx.strokeStyle = '#c33'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(a.x - 14*d, a.y); ctx.lineTo(a.x - 18*d, a.y - 3);
+  ctx.moveTo(a.x - 14*d, a.y); ctx.lineTo(a.x - 18*d, a.y + 3); ctx.stroke();
+  if (a.jav) ctx.restore();
+}
+
+function drawHUD() {
+  for (let i=0;i<5;i++) {
+    ctx.fillStyle = i < player.hp ? '#e33' : '#4a2a2a';
+    const x = 24 + i*34, y = 26;
+    ctx.beginPath(); ctx.moveTo(x, y+6);
+    ctx.bezierCurveTo(x-14, y-8, x-6, y-18, x, y-6);
+    ctx.bezierCurveTo(x+6, y-18, x+14, y-8, x, y+6); ctx.fill();
+  }
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 16px monospace'; ctx.textAlign = 'left';
+  ctx.fillText('Poeni: ' + score, 20, 62);
+  ctx.fillStyle = mace.active ? '#777' : '#ffd34d';
+  ctx.fillText('Buzdovan [K]: ' + (mace.active ? 'u letu' : 'spreman'), 20, 84);
+  ctx.fillStyle = player.shield ? '#6cf' : '#fff';
+  ctx.fillText('Stit [L/Shift]: ' + (player.shield ? 'podignut' : 'spusten'), 20, 106);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'right';
+  ctx.fillText('Nivo ' + (curLevel + 1) + '/' + LEVELS.length, W - 20, 52);
+  ctx.textAlign = 'left';
+  // progres
+  ctx.fillStyle = 'rgba(0,0,0,.4)'; ctx.fillRect(W-220, 20, 200, 10);
+  ctx.fillStyle = '#ffd34d'; ctx.fillRect(W-220, 20, 200*Math.min(1, player.x/door.x), 10);
+  drawBossHUD();
+}
+
+function overlayText(title, sub, color) {
+  ctx.fillStyle = 'rgba(10,6,20,.75)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color; ctx.font = 'bold 56px Georgia, serif'; ctx.fillText(title, W/2, 190);
+  ctx.fillStyle = '#fff'; ctx.font = '20px monospace';
+  sub.forEach((l,i) => ctx.fillText(l, W/2, 250 + i*30));
+}
+
+function draw() {
+  drawBackground();
+  ctx.save(); ctx.translate(-Math.round(cam), 0);
+  drawPlatforms(); drawDoor();
+  if (boss && !boss.dead) drawDoorLock();
+  enemies.forEach(drawEnemy);
+  archers.forEach(drawArcher);
+  drawBoss();
+  drawPlayer(); drawMace();
+  arrows.forEach(drawArrow);
+  sparks.forEach(s => { ctx.fillStyle = '#ffe27a'; ctx.fillRect(s.x, s.y, 3, 3); });
+  ctx.restore();
+  drawHUD();
+
+  if (state === 'start') overlayText('MARKO KRALJEVIC', [
+    'A/D ili strelice - kretanje    W/Space - skok',
+    'J - mac    K - baci buzdovan (vraca se)',
+    'L ili Shift (drzi) - stit: blokira strele i udarce spreda',
+    'S ili strelica dole (drzi) - cucni: strele lete iznad tebe',
+    '',
+    'Pobedi osmanlijske vojnike i stigni do vrata!',
+    '',
+    'Pritisni ENTER za pocetak'], '#ffd34d');
+  if (state === 'win') overlayText('POBEDA!', [
+    'Musa Kesedzija je pobedjen!', 'Marko Kraljevic pobedjuje!', 'Poeni: ' + score, '', 'ENTER - igraj ponovo'], '#7CFC7C');
+  if (state === 'levelclear') overlayText('NIVO ' + (curLevel + 1) + ' ZAVRSEN', [
+    LEVELS[curLevel].clear[0], LEVELS[curLevel].clear[1], '',
+    'Poeni: ' + score + '   (+2 srca)', '', 'ENTER - sledeci nivo'], '#ffd34d');
+  if (state === 'dead') overlayText('KRAJ IGRE', [
+    'Marko je pao...', '', 'ENTER - pokusaj ponovo'], '#ff6b6b');
+}
+
+// ---------- LOOP ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last)/1000); last = now;
+  if (state === 'play') update(dt);
+  else t += dt;
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
